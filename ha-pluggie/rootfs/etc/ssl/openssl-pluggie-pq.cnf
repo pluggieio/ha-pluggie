@@ -1,0 +1,12 @@
+# Pluggie scripts: TLS 1.3 with X25519MLKEM768 only
+openssl_conf = pluggie_init
+
+[pluggie_init]
+ssl_conf = pluggie_ssl
+
+[pluggie_ssl]
+system_default = pluggie_tls
+
+[pluggie_tls]
+MinProtocol = TLSv1.3
+Groups = X25519MLKEM768

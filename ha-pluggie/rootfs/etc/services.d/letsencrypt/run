@@ -5,6 +5,17 @@ bashio::log.level "${log_level}"
 
 s6-svc -O /var/run/s6/legacy-services/letsencrypt
 
+# remove the DSA warning filter once certbot (5.10.0) no longer imports DSA
+certbot() { PYTHONWARNINGS="ignore:DSA is deprecated" command certbot "$@"; }
+
+# certbot output to the add-on log in its format
+log_certbot() {
+    local level="$1" line
+    while IFS= read -r line; do
+        [ -n "${line}" ] && "bashio::log.${level}" "certbot: ${line}"
+    done <<< "$2"
+}
+
 # Check Access Key or /etc/pluggie.state. If not OK, no Letsencrypt
 access_key=$(bashio::config 'configuration.access_key')
 if [ "${access_key}" = "XXXXX" ] || [ -z "${access_key}" ] || { [ -f "/etc/pluggie.state" ] && [ "$(cat /etc/pluggie.state)" = "invalid_key" ]; }; then
@@ -193,7 +204,9 @@ if bashio::config.exists 'key_type'; then
     fi
 else
     bashio::log.debug "Detecting existing certificate type for ${DOMAIN_ARR[1]}"
-    readarray -t CBCERTS < <(certbot certificates --non-interactive --cert-name "${DOMAIN_ARR[1]}" --config-dir "$CERT_DIR" --work-dir "$WORK_DIR")
+    CB_OUT=$(certbot certificates --non-interactive --cert-name "${DOMAIN_ARR[1]}" --config-dir "$CERT_DIR" --work-dir "$WORK_DIR" 2>&1)
+    log_certbot debug "${CB_OUT}"
+    readarray -t CBCERTS <<< "${CB_OUT}"
     for output in "${CBCERTS[@]}"; do
         if [[ $output =~ "No certificates found." ]]; then
             bashio::log.debug "No certificate found - using 'ecdsa' key type."
@@ -241,15 +254,17 @@ else
 fi
 
 if [ "${SKIP_CERTBOT}" -eq 0 ]; then
-    if certbot certonly ${QUIET_OPT} --non-interactive --keep-until-expiring --expand \
+    if CB_OUT=$(certbot certonly ${QUIET_OPT} --non-interactive --keep-until-expiring --expand \
         --email "${PLUGGIE_EMAIL}" --agree-tos \
         "${KEY_ARGUMENTS[@]}" \
         --cert-name "${DOMAIN_ARR[1]}" "${DOMAIN_ARR[@]}" \
         --config-dir "$CERT_DIR" --work-dir "$WORK_DIR" \
         --preferred-challenges "http" "${ACME_CUSTOM_SERVER_ARGUMENTS[@]}" --standalone \
-        --preferred-chain "ISRG Root X1"; then
+        --preferred-chain "ISRG Root X1" 2>&1); then
+        log_certbot debug "${CB_OUT}"
         bashio::log.debug "certbot completed successfully."
     else
+        log_certbot warning "${CB_OUT}"
         # certbot failed (e.g. ACME server outage). With --keep-until-expiring it does
         # not delete existing files, so we can fall back to the current certificate if
         # one exists and is not yet expired.

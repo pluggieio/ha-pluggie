@@ -416,7 +416,7 @@ if [ -n "${CURRENT_ENDPOINT_IP}" ] && [ -n "${PLUGGIE_ENDPOINT1_IP}" ] && [ "${C
     # operator moved tunnel to a new edge and reassigned the apiserver).
     # Header piped via stdin so the bearer token doesn't appear in process args.
     response=$(printf 'Authorization: Bearer %s\n' "$(bashio::config 'configuration.access_key')" \
-        | curl -s --header @- "https://${PLUGGIE_APISERVER}/api/settings")
+        | curl -s --curves X25519MLKEM768 --header @- "https://${PLUGGIE_APISERVER}/api/settings")
     NEW_APISERVER=$(echo "${response}" | jq -r '.client_tunnel_settings.apiserver')
 
     # If API server changed, update it in config

@@ -1,5 +1,6 @@
 #!/usr/local/bin/python
 
+import pq_tls  # noqa: F401  must stay the first import
 import os
 import json
 import logging

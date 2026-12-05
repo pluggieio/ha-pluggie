@@ -9,6 +9,7 @@ potential MITM attacks where a relay server might substitute its own
 certificate.
 """
 
+import pq_tls  # noqa: F401  must stay the first import
 import hashlib
 import json
 import logging

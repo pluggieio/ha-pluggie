@@ -1,8 +1,10 @@
 #!/usr/local/bin/python
 
+import pq_tls  # noqa: F401  must stay the first import
 import os
 import sys
 import argparse
+import base64
 import requests
 import socket
 import logging
@@ -67,7 +69,8 @@ def load_or_generate_keypair(pluggie_dir):
         try:
             with open(key_file, 'r') as f:
                 stored_key = f.read().strip()
-            p_key = WireguardKey(stored_key)
+            # standard base64; the library decodes strings as URL-safe base64
+            p_key = WireguardKey(base64.b64decode(stored_key))
             logging.debug("Loaded existing keypair from persistent storage.")
             return str(p_key), str(p_key.public_key())
         except Exception as e:

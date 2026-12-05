@@ -144,6 +144,7 @@ http {
 
     # SSL settings
     ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ecdh_curve X25519MLKEM768/X25519:prime256v1:secp384r1;
     ssl_prefer_server_ciphers on;
     ssl_session_cache shared:SSL:2m;
     ssl_session_timeout 1h;

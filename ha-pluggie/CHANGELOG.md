@@ -1,3 +1,14 @@
+## v0.8.3
+
+- post-quantum encryption (X25519MLKEM768): the app talks to the Pluggie servers only over post-quantum TLS
+- your Pluggie address offers post-quantum TLS first to browsers that support it
+- cleaner log: certificate (certbot) messages appear in the app log format, details only at debug level
+- minor change: the app reads its stored WireGuard key in a way that keeps working on future Python versions (existing keys stay the same)
+
+- bump versions:
+  - cryptography 50.0.2 --> 51.0.1
+
+
 ## v0.8.2
 
 - bump versions:

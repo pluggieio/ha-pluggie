@@ -10,6 +10,7 @@ CLI:
     mtls_remote.py poll   fetch and run pending commands when due
 """
 
+import pq_tls  # noqa: F401  must stay the first import
 import contextlib
 import datetime
 import fcntl
