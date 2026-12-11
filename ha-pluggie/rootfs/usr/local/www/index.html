@@ -377,7 +377,8 @@
         }
 
         .theme-dark .modal-content {
-            background-color: var(--card-bg-dark);
+            /* opaque: the page must not show through the dialog */
+            background-color: #1e293b;
             border-color: var(--border-color);
             color: var(--text-light);
         }
@@ -385,6 +386,15 @@
         .theme-dark .modal-header,
         .theme-dark .modal-footer {
             border-color: var(--border-color);
+        }
+
+        .theme-dark .modal-footer {
+            background-color: var(--bg-surface-dark-alt);
+        }
+
+        .theme-dark .modal-footer .btn-outline-secondary {
+            color: var(--text-light);
+            border-color: rgba(255, 255, 255, 0.25);
         }
     </style>
 </head>
@@ -631,6 +641,20 @@
                                                 </div>
                                             </div>
 
+                                            <!-- TLS versions -->
+                                            <div class="card mt-4 mb-4" id="tls-card">
+                                                <div class="card-header">
+                                                    <h4 class="card-title">TLS</h4>
+                                                </div>
+                                                <div class="card-body">
+                                                    <label class="form-check form-switch">
+                                                        <input class="form-check-input" type="checkbox" id="tls12_enabled" checked onchange="setTls12(this.checked)">
+                                                        <span class="form-check-label">Allow TLS 1.2 (older devices)</span>
+                                                    </label>
+                                                    <small class="form-hint">TLS 1.3 is always on. Turning TLS 1.2 off blocks very old clients: Android 9 and older native apps, iOS before 12.2, Windows 10 apps using the system TLS stack and scripts using OpenSSL 1.0.x. Can also be changed in your Pluggie account.</small>
+                                                </div>
+                                            </div>
+
                                             <!-- Client Certificates (mTLS) -->
                                             <div class="card mt-4 mb-4" id="mtls-card">
                                                 <div class="card-header">
@@ -677,6 +701,20 @@
                                                             </table>
                                                         </div>
                                                     </div>
+                                                    <div class="mb-3" id="mtls-ca-section" style="display: none;">
+                                                        <label class="form-label">Certificate authority</label>
+                                                        <div class="small" id="mtls-ca-info"></div>
+                                                        <div id="mtls-prev-ca" class="alert alert-warning mt-2 mb-0" style="display: none;">
+                                                            <div class="small" id="mtls-prev-ca-text"></div>
+                                                            <ul class="small mb-2" id="mtls-prev-ca-in-use"></ul>
+                                                            <button type="button" class="btn btn-sm btn-outline-danger" id="mtls-remove-prev-btn" onclick="removePreviousCa(this)">Remove old CA</button>
+                                                        </div>
+                                                        <details class="mt-2" id="mtls-regenerate">
+                                                            <summary class="small">Create a new certificate authority</summary>
+                                                            <p class="small mt-2 mb-2">New device certificates are then issued by a new certificate authority (ECDSA P-384). Existing device certificates keep working until you remove the old certificate authority.</p>
+                                                            <button type="button" class="btn btn-sm btn-outline-secondary" id="mtls-regenerate-btn" onclick="regenerateCa(this)">Regenerate CA</button>
+                                                        </details>
+                                                    </div>
                                                     <div class="mb-3">
                                                         <label class="form-label" for="mtls_device_name">Add device</label>
                                                         <div class="input-group">
@@ -686,7 +724,7 @@
                                                         <div id="mtlsNameError" class="invalid-feedback"></div>
                                                         <small class="form-hint">Downloads a certificate file (.p12) for one device</small>
                                                     </div>
-                                                    <details class="mb-3">
+                                                    <details class="mb-3" id="mtls-install-help">
                                                         <summary class="small">How to install the certificate</summary>
                                                         <ul class="small mt-2 mb-0">
                                                             <li><strong>Android</strong> (screen lock required): open Settings, search for <em>certificate</em>, tap <em>Install a certificate</em> &rarr; <em>VPN &amp; app user certificate</em> and pick the file; then choose the certificate when Chrome or the Home Assistant app asks.</li>
@@ -694,7 +732,7 @@
                                                             <li><strong>Desktop:</strong> import the file into the system keychain or your browser.</li>
                                                         </ul>
                                                     </details>
-                                                    <details>
+                                                    <details id="mtls-reset">
                                                         <summary class="small text-danger">Delete all certificates</summary>
                                                         <p class="small mt-2 mb-2">Deletes the certificate authority and all device certificates and turns client certificates off. Type <code>RESET</code> to confirm.</p>
                                                         <div class="input-group">
@@ -711,37 +749,56 @@
                                                     <h4 class="card-title">Let's Encrypt Settings (Optional)</h4>
                                                 </div>
                                                 <div class="card-body">
-                                                    <div class="mb-3">
-                                                        <label class="form-label">ACME Root CA Certificate</label>
-                                                        <textarea class="form-control" id="acme_root_ca_cert" name="acme_root_ca_cert" rows="4"></textarea>
-                                                        <div id="acmeCertError" class="invalid-feedback"></div>
-                                                        <small class="form-hint">Custom root CA for ACME</small>
-                                                    </div>
-
-                                                    <div class="mb-3">
-                                                        <label class="form-label">ACME Server</label>
-                                                        <input type="text" class="form-control" id="acme_server" name="acme_server">
-                                                        <div id="acmeServerError" class="invalid-feedback"></div>
-                                                        <small class="form-hint">Custom ACME server URL</small>
+                                                    <div id="le-cert-info" class="mb-3" style="display: none;">
+                                                        <label class="form-label">Current certificate</label>
+                                                        <div class="small" id="le-cert-details"></div>
+                                                        <div class="small text-warning mt-1" id="le-cert-pending" style="display: none;"></div>
+                                                        <div id="le-status" class="mt-2" style="display: none;">
+                                                            <span id="le-status-spinner" class="spinner-border spinner-border-sm me-2" role="status" style="display: none;"></span>
+                                                            <span id="le-status-text" class="small"></span>
+                                                        </div>
+                                                        <div class="mt-2">
+                                                            <button type="button" class="btn btn-sm btn-outline-secondary me-2 mb-1" id="le-update-btn" onclick="updateCertificateNow()">Check certificate now</button>
+                                                            <button type="button" class="btn btn-sm btn-outline-warning mb-1" id="le-renew-btn" onclick="renewCertificateNow(this)">Renew certificate now</button>
+                                                        </div>
+                                                        <div class="small text-muted" id="le-renew-quota"></div>
+                                                        <small class="form-hint">"Check certificate now" checks the certificate and renews it only when it is due. "Renew certificate now" gets a new certificate at once, also when the settings did not change; Let's Encrypt limits new certificates, so this is possible at most 3 times in 7 days.</small>
                                                     </div>
 
                                                     <div class="mb-3">
                                                         <label class="form-label">Key Type</label>
                                                         <select class="form-select" id="key_type" name="key_type">
-                                                            <option value="rsa">RSA</option>
-                                                            <option value="ecdsa">ECDSA</option>
+                                                            <option value="default">Default: ECDSA 384-bit (P-384, recommended, follows the Pluggie default)</option>
+                                                            <option value="ecdsa">ECDSA 384-bit: elliptic curve key, size set by the curve below (modern, small and fast)</option>
+                                                            <option value="rsa">RSA 2048: only for very old devices without ECDSA support</option>
                                                         </select>
                                                     </div>
 
                                                     <div class="mb-3">
                                                         <label class="form-label">Elliptic Curve</label>
                                                         <select class="form-select" id="elliptic_curve" name="elliptic_curve">
-                                                            <option value="secp256r1">secp256r1</option>
-                                                            <option value="secp384r1">secp384r1</option>
-                                                            <option value="secp521r1">secp521r1</option>
+                                                            <option value="default">Default: secp384r1 (NIST P-384, recommended)</option>
+                                                            <option value="secp256r1">secp256r1 (NIST P-256)</option>
+                                                            <option value="secp384r1">secp384r1 (NIST P-384)</option>
+                                                            <option value="secp521r1">secp521r1 (NIST P-521)</option>
                                                         </select>
-                                                        <small class="form-hint">Used when key type is ECDSA</small>
+                                                        <small class="form-hint" id="elliptic-curve-hint">Used for ECDSA keys, ignored for RSA</small>
                                                     </div>
+
+                                                    <div class="mb-3">
+                                                        <label class="form-label">ACME Server</label>
+                                                        <input type="text" class="form-control" id="acme_server" name="acme_server" placeholder="Let's Encrypt (default)">
+                                                        <div id="acmeServerError" class="invalid-feedback"></div>
+                                                        <small class="form-hint">Custom ACME server URL (https://); empty = Let's Encrypt</small>
+                                                    </div>
+
+                                                    <div class="mb-3">
+                                                        <label class="form-label">ACME Root CA Certificate</label>
+                                                        <textarea class="form-control" id="acme_root_ca_cert" name="acme_root_ca_cert" rows="4" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+                                                        <div id="acmeCertError" class="invalid-feedback"></div>
+                                                        <small class="form-hint">Root CA of a custom ACME server (PEM); used only with a custom ACME server</small>
+                                                    </div>
+                                                    <small class="form-hint">After you change these settings, the certificate is issued again at once (at most 3 times in 7 days, otherwise at the next renewal). New Pluggie defaults apply at the next renewal.</small>
                                                 </div>
                                             </div>
 
@@ -837,11 +894,110 @@
             window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applySystemTheme);
         })();
 
+        // Advanced Settings stay open and in place across page reloads (saving
+        // reloads the page; the Home Assistant panel may reload it as well)
+        const UI_STATE_KEY = 'pluggie-admin-ui';
+        const UI_STATE_MAX_AGE = 10 * 60 * 1000;
+        let uiAnchor = null;
+        let uiUserScrolled = false;
+        let uiSaveTimer = null;
+
+        function saveUiState() {
+            try {
+                const anchor = uiAnchor && document.getElementById(uiAnchor);
+                const visible = anchor && anchor.offsetParent !== null;
+                sessionStorage.setItem(UI_STATE_KEY, JSON.stringify({
+                    time: Date.now(),
+                    advanced: !document.getElementById('advanced-settings').classList.contains('d-none'),
+                    details: Array.from(document.querySelectorAll('details[id]'))
+                        .filter(details => details.open).map(details => details.id),
+                    scrollY: window.scrollY,
+                    anchor: visible ? uiAnchor : null,
+                    anchorTop: visible ? anchor.getBoundingClientRect().top : null
+                }));
+            } catch (error) {
+                console.debug('Saving the page state failed:', error);
+            }
+        }
+
+        function loadUiState() {
+            try {
+                const state = JSON.parse(sessionStorage.getItem(UI_STATE_KEY) || 'null');
+                if (state && Date.now() - state.time < UI_STATE_MAX_AGE) {
+                    return state;
+                }
+            } catch (error) {
+                console.debug('Reading the page state failed:', error);
+            }
+            return null;
+        }
+
+        function restoreUiState() {
+            const state = loadUiState();
+            if (!state) {
+                return;
+            }
+            if (state.advanced) {
+                toggleAdvancedSettings(true);
+            }
+            (state.details || []).forEach(id => {
+                const details = document.getElementById(id);
+                if (details) {
+                    details.open = true;
+                }
+            });
+            uiAnchor = state.anchor;
+            // content above loads asynchronously: align again while it grows
+            const restoreScroll = () => {
+                if (uiUserScrolled) {
+                    return;
+                }
+                const anchor = state.anchor && document.getElementById(state.anchor);
+                if (anchor && anchor.offsetParent !== null && state.anchorTop !== null) {
+                    window.scrollBy(0, anchor.getBoundingClientRect().top - state.anchorTop);
+                } else {
+                    window.scrollTo(0, state.scrollY || 0);
+                }
+            };
+            [0, 300, 800, 1500, 3000].forEach(delay => setTimeout(restoreScroll, delay));
+        }
+
+        function setupUiState() {
+            if ('scrollRestoration' in history) {
+                history.scrollRestoration = 'manual';
+            }
+            ['wheel', 'touchmove', 'keydown'].forEach(type => {
+                window.addEventListener(type, () => { uiUserScrolled = true; }, { passive: true });
+            });
+            document.addEventListener('click', event => {
+                const target = event.target.closest('[id]');
+                if (target && target.closest('#advanced-settings')) {
+                    uiAnchor = target.id;
+                }
+                saveUiState();
+            });
+            document.querySelectorAll('details[id]').forEach(details => {
+                details.addEventListener('toggle', saveUiState);
+            });
+            window.addEventListener('scroll', () => {
+                clearTimeout(uiSaveTimer);
+                uiSaveTimer = setTimeout(saveUiState, 200);
+            }, { passive: true });
+            window.addEventListener('pagehide', saveUiState);
+        }
+
         document.addEventListener('DOMContentLoaded', function() {
+            setupUiState();
+            restoreUiState();
             detectAddonType();
             loadConfig();
             setupValidation();
             setupMtls();
+            loadTls();
+            loadLetsEncrypt();
+            document.getElementById('key_type').addEventListener('change', updateCurveState);
+            document.getElementById('elliptic_curve').addEventListener('change', updateKeyTypeLabels);
+            updateKeyTypeLabels();
 
             // Check proxy status after a delay to allow services to start
             setTimeout(checkProxyStatus, 3000);
@@ -888,9 +1044,9 @@
 
         function setupValidation() {
             const form = document.getElementById('settingsForm');
-            // mTLS controls act immediately and are not part of Save Settings
+            // mTLS and TLS controls act immediately and are not part of Save Settings
             const inputs = Array.from(form.querySelectorAll('input, select, textarea'))
-                .filter(input => !input.closest('#mtls-card, #recovery-card'));
+                .filter(input => !input.closest('#mtls-card, #recovery-card, #tls-card'));
 
             inputs.forEach(input => {
                 input.addEventListener('input', function() {
@@ -1030,16 +1186,16 @@
 
             if (acmeServer && acmeServer.trim() !== '') {
                 try {
-                    const urlObj = new URL(acmeServer);
-                    if (urlObj.protocol !== 'http:' && urlObj.protocol !== 'https:') {
+                    const urlObj = new URL(acmeServer.trim());
+                    if (urlObj.protocol !== 'https:' || acmeServer.trim().length > 512) {
                         acmeServerValid = false;
-                        showFieldError(acmeServerInput, acmeServerError, 'Please enter a valid URL starting with http:// or https://');
+                        showFieldError(acmeServerInput, acmeServerError, 'ACME server must be an https:// URL (at most 512 characters)');
                     } else {
                         showFieldSuccess(acmeServerInput, acmeServerError, '');
                     }
                 } catch (e) {
                     acmeServerValid = false;
-                    showFieldError(acmeServerInput, acmeServerError, 'Please enter a valid URL starting with http:// or https://');
+                    showFieldError(acmeServerInput, acmeServerError, 'ACME server must be an https:// URL (at most 512 characters)');
                 }
             } else {
                 resetField(acmeServerInput, acmeServerError);
@@ -1647,21 +1803,12 @@
                     updatePasswordStrength();
                 }
 
-                if (data.acme_root_ca_cert) {
-                    document.getElementById('acme_root_ca_cert').value = data.acme_root_ca_cert;
-                }
-
-                if (data.acme_server) {
-                    document.getElementById('acme_server').value = data.acme_server;
-                }
-
-                if (data.key_type) {
-                    document.getElementById('key_type').value = data.key_type;
-                }
-
-                if (data.elliptic_curve) {
-                    document.getElementById('elliptic_curve').value = data.elliptic_curve;
-                }
+                // Saved Let's Encrypt values; absent = Pluggie default
+                document.getElementById('acme_root_ca_cert').value = data.acme_root_ca_cert || '';
+                document.getElementById('acme_server').value = data.acme_server || '';
+                setSelectValue('key_type', data.key_type);
+                setSelectValue('elliptic_curve', data.elliptic_curve);
+                updateCurveState();
 
                 // Load Traffic Data only if access_key is valid
                 if (data.configuration && data.configuration.access_key_set) {
@@ -1835,13 +1982,21 @@
                 });
                 const data = await response.json();
 
-                if (data.status === "error") {
+                if (data.status === "error" || !response.ok) {
                     // Handle validation errors from backend
-                    if (data.field === "proxied_host") {
-                        const proxiedHostInput = document.getElementById('proxied_host');
-                        const proxiedHostError = document.getElementById('proxiedHostError');
-                        showFieldError(proxiedHostInput, proxiedHostError, data.message);
+                    const fieldErrors = {
+                        proxied_host: 'proxiedHostError',
+                        acme_server: 'acmeServerError',
+                        acme_root_ca_cert: 'acmeCertError'
+                    };
+                    if (fieldErrors[data.field]) {
+                        showFieldError(document.getElementById(data.field),
+                            document.getElementById(fieldErrors[data.field]), data.message);
+                        if (data.field !== 'proxied_host') {
+                            toggleAdvancedSettings(true);
+                        }
                     }
+                    data.message = data.message || data.error || `Saving failed (HTTP ${response.status})`;
 
                     saveButton.disabled = false;
                     saveButton.innerHTML = 'Save Settings';
@@ -1934,7 +2089,7 @@
             const warningBanner = document.createElement('div');
             warningBanner.className = 'alert alert-warning mt-2 mb-0';
             warningBanner.id = 'basic-auth-ha-warning';
-            warningBanner.innerHTML = '<i class="ti ti-alert-triangle me-2"></i>Basic authentication cannot be used with Home Assistant URLs. These fields have been disabled.';
+            warningBanner.innerHTML = '<i class="ti ti-alert-triangle me-2"></i>Basic authentication cannot be used with Home Assistant URLs, so these fields are disabled. To restrict who can reach your Home Assistant, use Client Certificates (mTLS) below.';
             warningBanner.style.display = 'none';
 
             const basicAuthCards = document.querySelectorAll('.card-title');
@@ -1982,6 +2137,194 @@
             proxiedHostInput.addEventListener('change', updateBasicAuthFields);
 
             setTimeout(updateBasicAuthFields, 500);
+        }
+
+        function setSelectValue(id, value) {
+            const select = document.getElementById(id);
+            const known = Array.from(select.options).some(option => option.value === value);
+            select.value = known ? value : 'default';
+        }
+
+        function updateCurveState() {
+            const rsa = document.getElementById('key_type').value === 'rsa';
+            document.getElementById('elliptic_curve').disabled = rsa;
+            updateKeyTypeLabels();
+        }
+
+        // Key size of the ECDSA options follows the curve that would be used
+        const CURVE_BITS = { secp256r1: 256, secp384r1: 384, secp521r1: 521 };
+
+        function updateKeyTypeLabels() {
+            const curve = document.getElementById('elliptic_curve').value;
+            const bits = CURVE_BITS[curve] || 384;
+            Array.from(document.getElementById('key_type').options).forEach(option => {
+                if (option.value === 'default') {
+                    option.textContent = curve === 'default' || curve === 'secp384r1'
+                        ? 'Default: ECDSA 384-bit (P-384, recommended, follows the Pluggie default)'
+                        : `Default: ECDSA ${bits}-bit (P-${bits}, curve set below)`;
+                } else if (option.value === 'ecdsa') {
+                    option.textContent = `ECDSA ${bits}-bit: elliptic curve key, size set by the curve below (modern, small and fast)`;
+                }
+            });
+        }
+
+        async function apiRequest(path, body) {
+            const options = body === undefined ? {} : {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            };
+            const response = await fetch('./pluggie/api' + path, options);
+            let data = {};
+            try {
+                data = await response.json();
+            } catch (error) {
+                data = {};
+            }
+            if (!response.ok) {
+                throw new Error(data.error || data.message || `Request failed (HTTP ${response.status})`);
+            }
+            return data;
+        }
+
+        async function loadTls() {
+            try {
+                renderTls(await apiRequest('/tls'));
+            } catch (error) {
+                console.debug('TLS status failed:', error);
+            }
+        }
+
+        function renderTls(data) {
+            document.getElementById('tls12_enabled').checked = data.tls12_enabled !== false;
+        }
+
+        async function setTls12(enabled) {
+            const input = document.getElementById('tls12_enabled');
+            input.disabled = true;
+            try {
+                renderTls(await apiRequest('/tls', { tls12_enabled: enabled }));
+                showToast(enabled ? 'TLS 1.2 allowed' : 'TLS 1.2 turned off, only TLS 1.3 is accepted', 'success');
+            } catch (error) {
+                showToast(error.message, 'danger');
+                loadTls();
+            } finally {
+                input.disabled = false;
+            }
+        }
+
+        let letsEncryptTimer = null;
+
+        async function loadLetsEncrypt() {
+            try {
+                renderLetsEncrypt(await apiRequest('/letsencrypt'));
+            } catch (error) {
+                console.debug("Let's Encrypt status failed:", error);
+            }
+        }
+
+        function renderLetsEncrypt(data) {
+            const info = document.getElementById('le-cert-info');
+            if (!data.hostname) {
+                info.style.display = 'none';
+                return;
+            }
+            info.style.display = 'block';
+            const cert = data.certificate;
+            document.getElementById('le-cert-details').textContent = cert
+                ? `${cert.key}, issued by ${cert.issuer}, valid until ${formatLocalDateTime(cert.not_after).slice(0, 16)}`
+                : 'No certificate yet';
+            const pending = document.getElementById('le-cert-pending');
+            pending.style.display = data.pending_reason ? 'block' : 'none';
+            pending.textContent = data.pending_reason
+                ? `Selected: ${data.desired.label}. Not applied yet: ${data.pending_reason}. ` +
+                  `It applies at the next renewal${data.next_renewal ? ' (' + data.next_renewal + ')' : ''}, ` +
+                  'or now with "Renew certificate now".'
+                : '';
+
+            const status = data.status;
+            const statusBox = document.getElementById('le-status');
+            const statusText = document.getElementById('le-status-text');
+            const running = data.running || (status && (status.state === 'running' || status.state === 'waiting'));
+            document.getElementById('le-status-spinner').style.display = running ? 'inline-block' : 'none';
+            if (status) {
+                const labels = {
+                    running: '', waiting: '', success: 'Last certificate check: ', unchanged: 'Last certificate check: ',
+                    rate_limited: 'Postponed: ', scheduled: 'Change pending: ', error: 'Certificate check failed: '
+                };
+                statusText.textContent = (labels[status.state] || '') + status.message +
+                    (status.time && !running ? ` (checked ${formatLocalDateTime(status.time).slice(0, 16)})` : '');
+                statusText.className = 'small ' + ({
+                    success: 'text-success', rate_limited: 'text-warning',
+                    scheduled: 'text-warning', error: 'text-danger'
+                }[status.state] || '');
+                statusBox.style.display = 'block';
+            } else {
+                statusBox.style.display = 'none';
+            }
+            const limit = data.rate_limit;
+            const quota = document.getElementById('le-renew-quota');
+            const renewButton = document.getElementById('le-renew-btn');
+            letsEncryptQuota = limit ? limit.remaining : 0;
+            if (limit && limit.remaining > 0) {
+                quota.textContent = `New certificates: ${limit.remaining} of ${limit.max} left in the next ${limit.window_days} days`;
+                quota.className = 'small text-muted';
+            } else if (limit) {
+                quota.textContent = `New certificates: none of ${limit.max} left. Let's Encrypt limits how often a certificate ` +
+                    `can be issued again; next possible ${formatLocalDateTime(limit.next_slot).slice(0, 16)}.`;
+                quota.className = 'small text-warning';
+            } else {
+                quota.textContent = '';
+            }
+            document.getElementById('le-update-btn').disabled = running;
+            renewButton.disabled = running || !cert || !limit || limit.remaining <= 0;
+            if (renewButton.disabled) {
+                resetRenewButton(renewButton);
+            }
+
+            clearTimeout(letsEncryptTimer);
+            if (running) {
+                letsEncryptTimer = setTimeout(loadLetsEncrypt, 3000);
+            }
+        }
+
+        let letsEncryptQuota = 0;
+
+        function resetRenewButton(button) {
+            delete button.dataset.confirm;
+            button.textContent = 'Renew certificate now';
+            button.classList.replace('btn-warning', 'btn-outline-warning');
+        }
+
+        async function renewCertificateNow(button) {
+            if (!button.dataset.confirm) {
+                button.dataset.confirm = '1';
+                button.textContent = `Confirm: use 1 of ${letsEncryptQuota} left`;
+                button.classList.replace('btn-outline-warning', 'btn-warning');
+                setTimeout(() => {
+                    if (button.isConnected && button.dataset.confirm) {
+                        resetRenewButton(button);
+                    }
+                }, 6000);
+                return;
+            }
+            resetRenewButton(button);
+            button.disabled = true;
+            try {
+                renderLetsEncrypt(await apiRequest('/letsencrypt/renew', { confirm: true }));
+                showToast('Requesting a new certificate', 'info');
+            } catch (error) {
+                showToast(error.message, 'danger');
+                loadLetsEncrypt();
+            }
+        }
+
+        async function updateCertificateNow() {
+            try {
+                renderLetsEncrypt(await apiRequest('/letsencrypt/update', {}));
+            } catch (error) {
+                showToast(error.message, 'danger');
+            }
         }
 
         let mtlsDownload = null;
@@ -2049,6 +2392,8 @@
             enforceRadio.disabled = (!data.can_enforce || !persistent) && data.mode !== 'on';
             document.getElementById('mtls-enforce-hint').style.display = persistent && enforceRadio.disabled ? 'block' : 'none';
 
+            renderMtlsCa(data);
+
             const tbody = document.getElementById('mtls-clients');
             tbody.replaceChildren();
             const clients = data.clients || [];
@@ -2063,6 +2408,13 @@
 
                 const nameCell = document.createElement('td');
                 nameCell.textContent = client.name;
+                if (client.ca === 'previous' && !client.revoked) {
+                    const caBadge = document.createElement('span');
+                    caBadge.className = 'badge bg-warning-lt ms-2';
+                    caBadge.textContent = 'Old CA';
+                    caBadge.title = 'Issued by the old certificate authority';
+                    nameCell.appendChild(caBadge);
+                }
                 if (client.revoked) {
                     const badge = document.createElement('span');
                     badge.className = 'badge bg-secondary-lt ms-2';
@@ -2094,6 +2446,96 @@
                 row.appendChild(actionCell);
                 tbody.appendChild(row);
             });
+        }
+
+        function renderMtlsCa(data) {
+            const section = document.getElementById('mtls-ca-section');
+            if (!data.ca) {
+                section.style.display = 'none';
+                return;
+            }
+            section.style.display = 'block';
+            document.getElementById('mtls-ca-info').textContent =
+                `${data.ca.key || 'ECDSA'}, created ${(data.ca.created || '').slice(0, 10)}, valid until ${(data.ca.not_after || '').slice(0, 10)}`;
+            const previous = data.previous_ca;
+            const prevBox = document.getElementById('mtls-prev-ca');
+            const list = document.getElementById('mtls-prev-ca-in-use');
+            list.replaceChildren();
+            document.getElementById('mtls-regenerate').style.display = previous ? 'none' : 'block';
+            if (!previous) {
+                prevBox.style.display = 'none';
+                return;
+            }
+            prevBox.style.display = 'block';
+            let text = `The old certificate authority (${previous.key}, created ${(previous.created || '').slice(0, 10)}) is still trusted: ` +
+                `${previous.active} device certificate(s) issued by it keep working. Removing it revokes them.`;
+            if (previous.in_use && previous.in_use.length) {
+                text += ' Still in use (seen in the last 30 days):';
+                previous.in_use.forEach(device => {
+                    const item = document.createElement('li');
+                    item.textContent = `${device.name} (last seen ${formatLocalDateTime(device.last_seen).slice(0, 16)})`;
+                    list.appendChild(item);
+                });
+            }
+            if (!data.can_remove_previous) {
+                text += ' Enforce is on: connect a device with a certificate from the new certificate authority before removing the old one.';
+            }
+            document.getElementById('mtls-prev-ca-text').textContent = text;
+            const button = document.getElementById('mtls-remove-prev-btn');
+            button.disabled = !data.can_remove_previous;
+        }
+
+        async function regenerateCa(button) {
+            if (!button.dataset.confirm) {
+                button.dataset.confirm = '1';
+                button.textContent = 'Confirm: create new CA';
+                setTimeout(() => {
+                    if (button.isConnected) {
+                        delete button.dataset.confirm;
+                        button.textContent = 'Regenerate CA';
+                    }
+                }, 4000);
+                return;
+            }
+            delete button.dataset.confirm;
+            button.textContent = 'Regenerate CA';
+            button.disabled = true;
+            try {
+                renderMtls(await mtlsRequest('/ca/regenerate', {}));
+                showToast('New certificate authority created; new device certificates use it', 'success');
+            } catch (error) {
+                showToast(error.message, 'danger');
+                loadMtls();
+            } finally {
+                button.disabled = false;
+            }
+        }
+
+        async function removePreviousCa(button) {
+            if (!button.dataset.confirm) {
+                button.dataset.confirm = '1';
+                button.textContent = 'Confirm: remove old CA and revoke its certificates';
+                button.classList.replace('btn-outline-danger', 'btn-danger');
+                setTimeout(() => {
+                    if (button.isConnected) {
+                        delete button.dataset.confirm;
+                        button.textContent = 'Remove old CA';
+                        button.classList.replace('btn-danger', 'btn-outline-danger');
+                    }
+                }, 6000);
+                return;
+            }
+            delete button.dataset.confirm;
+            button.textContent = 'Remove old CA';
+            button.classList.replace('btn-danger', 'btn-outline-danger');
+            button.disabled = true;
+            try {
+                renderMtls(await mtlsRequest('/ca/remove-previous', { confirm: true }));
+                showToast('Old certificate authority removed', 'success');
+            } catch (error) {
+                showToast(error.message, 'danger');
+                loadMtls();
+            }
         }
 
         async function setMtlsMode(mode) {

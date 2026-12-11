@@ -37,6 +37,10 @@ LOG_TRUNCATE_BYTES = 256 * 1024
 
 CA_KEY = "ca.key"
 CA_CERT = "ca.crt"
+# Replaced certificate authority, still trusted until removed
+CA_PREV_CERT = "prev_ca.crt"
+# Current + previous CA for nginx while both are trusted
+CA_BUNDLE = "ca_bundle.crt"
 STATE_FILE = "state.json"
 LAST_SEEN_FILE = "last_seen.json"
 LOCK_FILE = ".lock"
@@ -45,6 +49,11 @@ MODES = ("off", "test", "on")
 # Why the mode was last changed; reported with mode off
 REASONS = ("user", "reset", "remote", "state_missing", "error")
 CA_DAYS = 3650
+# New CAs and client certificates: ECDSA P-384, SHA-384
+KEY_CURVE = ec.SECP384R1
+SIGN_HASH = hashes.SHA384
+# A device counts as in use when seen within this time
+IN_USE_DAYS = 30
 CLIENT_DAYS = 1825
 CLOCK_SKEW = datetime.timedelta(minutes=5)
 PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -204,6 +213,22 @@ def load_ca_cert():
         return None
 
 
+def load_prev_ca_cert():
+    try:
+        with open(_path(CA_PREV_CERT), "rb") as f:
+            return x509.load_pem_x509_certificate(f.read())
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def key_label(key):
+    if isinstance(key, ec.EllipticCurvePublicKey):
+        names = {"secp256r1": "P-256", "secp384r1": "P-384",
+                 "secp521r1": "P-521"}
+        return f"ECDSA {names.get(key.curve.name, key.curve.name)}"
+    return type(key).__name__
+
+
 def load_ca():
     cert = load_ca_cert()
     if cert is None:
@@ -216,9 +241,12 @@ def load_ca():
     return key, cert
 
 
-def create_ca():
-    key = ec.generate_private_key(ec.SECP256R1())
+def create_ca(suffix=""):
+    key = ec.generate_private_key(KEY_CURVE())
     cn = f"Pluggie client CA {_hostname()}"[:64].strip()
+    if suffix:
+        # A distinct name for each regenerated CA
+        cn = f"{cn[:63 - len(suffix)].strip()} {suffix}"
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     now = _now()
     cert = (
@@ -241,7 +269,7 @@ def create_ca():
         .add_extension(
             x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
             critical=False)
-        .sign(key, hashes.SHA256())
+        .sign(key, SIGN_HASH())
     )
     _ensure_dir()
     _atomic_write(
@@ -258,7 +286,7 @@ def create_ca():
 
 def issue_certificate(ca_key, ca_cert, name):
     """Return (cert, p12_bytes, password); the private key exists only here."""
-    key = ec.generate_private_key(ec.SECP256R1())
+    key = ec.generate_private_key(KEY_CURVE())
     now = _now()
     cert = (
         x509.CertificateBuilder()
@@ -287,7 +315,7 @@ def issue_certificate(ca_key, ca_cert, name):
         .add_extension(
             x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
             critical=False)
-        .sign(ca_key, hashes.SHA256())
+        .sign(ca_key, SIGN_HASH())
     )
     password = generate_password()
     # Legacy PBES1/3DES + SHA-1 MAC: the only PKCS#12 flavour Android, iOS
@@ -333,6 +361,29 @@ def active_fingerprints(state):
     })
 
 
+def _read_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def client_ca_file():
+    """CA file for nginx: the bundle while a previous CA is trusted."""
+    current = _read_bytes(_path(CA_CERT))
+    previous = _read_bytes(_path(CA_PREV_CERT))
+    bundle_path = _path(CA_BUNDLE)
+    if current and previous:
+        bundle = current.rstrip(b"\n") + b"\n" + previous.rstrip(b"\n") + b"\n"
+        if _read_bytes(bundle_path) != bundle:
+            _atomic_write(bundle_path, bundle)
+        return bundle_path
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(bundle_path)
+    return _path(CA_CERT)
+
+
 def render(state, force_off=False):
     """Write the nginx snippets for the given state; return the mode used."""
     mode = "off" if force_off else effective_mode(state)
@@ -352,7 +403,7 @@ def render(state, force_off=False):
         server_lines = ["access_log off;"]
     else:
         server_lines = [
-            f"ssl_client_certificate {_path(CA_CERT)};",
+            f"ssl_client_certificate {client_ca_file()};",
             "ssl_verify_client optional;",
             "ssl_verify_depth 1;",
             f"access_log {MTLS_LOG_FILE} pluggie_mtls if=$pluggie_mtls_ok;",
@@ -442,29 +493,81 @@ def can_enforce(state, last_seen, exclude_id=None):
     )
 
 
+def client_ca(client, current_fp, previous_fp):
+    """"current", "previous" or "removed": the CA that issued client.
+    Clients from before CA regeneration carry no CA tag: current CA."""
+    ca = client.get("ca")
+    if ca is None or ca == current_fp:
+        return "current"
+    if previous_fp is not None and ca == previous_fp:
+        return "previous"
+    return "removed"
+
+
+def _ca_fingerprints():
+    current = load_ca_cert()
+    previous = load_prev_ca_cert()
+    return (fingerprint(current) if current is not None else None,
+            fingerprint(previous) if previous is not None else None)
+
+
+def _recently_seen(seen, days=IN_USE_DAYS):
+    return bool(seen) and seen >= _iso(_now() - datetime.timedelta(days=days))
+
+
+def _ca_view(cert):
+    return {
+        "created": _iso(cert.not_valid_before_utc + CLOCK_SKEW),
+        "not_after": _iso(cert.not_valid_after_utc),
+        "key": key_label(cert.public_key()),
+    }
+
+
 def public_view(state, last_seen):
     ca_cert = load_ca_cert()
+    prev_cert = load_prev_ca_cert()
+    current_fp, previous_fp = _ca_fingerprints()
     ca = None
     if ca_cert is not None:
-        ca = {
-            "created": _iso(ca_cert.not_valid_before_utc + CLOCK_SKEW),
-            "not_after": _iso(ca_cert.not_valid_after_utc),
+        ca = _ca_view(ca_cert)
+    clients = [
+        {
+            "id": c.get("id"),
+            "name": c.get("name"),
+            "created": c.get("created"),
+            "not_after": c.get("not_after"),
+            "revoked": bool(c.get("revoked")),
+            "last_seen": last_seen.get(c.get("fingerprint")),
+            "ca": client_ca(c, current_fp, previous_fp),
         }
+        for c in state["clients"]
+    ]
+    previous = None
+    if prev_cert is not None:
+        now_iso = _iso(_now())
+        old = [v for v, c in zip(clients, state["clients"])
+               if v["ca"] == "previous" and _is_active(c, now_iso)]
+        previous = dict(
+            _ca_view(prev_cert),
+            replaced=(state.get("previous_ca") or {}).get("replaced"),
+            active=len(old),
+            in_use=[{"id": v["id"], "name": v["name"],
+                     "last_seen": v["last_seen"]}
+                    for v in old if _recently_seen(v["last_seen"])],
+        )
+    current_clients = {"clients": [
+        c for c in state["clients"]
+        if client_ca(c, current_fp, previous_fp) == "current"]}
     return {
         "mode": effective_mode(state),
         "ca": ca,
-        "clients": [
-            {
-                "id": c.get("id"),
-                "name": c.get("name"),
-                "created": c.get("created"),
-                "not_after": c.get("not_after"),
-                "revoked": bool(c.get("revoked")),
-                "last_seen": last_seen.get(c.get("fingerprint")),
-            }
-            for c in state["clients"]
-        ],
+        "previous_ca": previous,
+        "clients": clients,
         "can_enforce": can_enforce(state, last_seen),
+        "can_remove_previous": (
+            previous is not None
+            and (effective_mode(state) != "on"
+                 or can_enforce(current_clients, last_seen))),
         "data_persistent": data_is_persistent(),
     }
 
@@ -488,7 +591,8 @@ def apply_nginx():
 
 def _snapshot():
     snap = {}
-    for name in (CA_KEY, CA_CERT, STATE_FILE, LAST_SEEN_FILE):
+    for name in (CA_KEY, CA_CERT, CA_PREV_CERT, CA_BUNDLE, STATE_FILE,
+                 LAST_SEEN_FILE):
         try:
             with open(_path(name), "rb") as f:
                 snap[name] = f.read()
@@ -582,6 +686,7 @@ def add_client(name):
             "name": name,
             "serial": format(cert.serial_number, "x"),
             "fingerprint": fingerprint(cert),
+            "ca": fingerprint(ca[1]),
             "created": _iso(_now()),
             "not_after": _iso(cert.not_valid_after_utc),
             "revoked": False,
@@ -601,6 +706,7 @@ def add_client(name):
         "not_after": client["not_after"],
         "revoked": False,
         "last_seen": None,
+        "ca": "current",
     }
     filename = "pluggie-" + re.sub(r"[^A-Za-z0-9._-]", "-", name) + ".p12"
     return view, filename, p12, password
@@ -633,12 +739,83 @@ def revoke_client(client_id):
     return get_status()
 
 
+def regenerate_ca():
+    """New P-384 CA for new device certificates; the replaced CA stays
+    trusted until remove_previous_ca()."""
+    def mutate(state, last_seen):
+        if os.path.isfile(_path(CA_PREV_CERT)):
+            raise MtlsError(
+                409, "Remove the old certificate authority before creating "
+                     "a new one")
+        old = load_ca_cert()
+        if old is None:
+            raise MtlsError(
+                409, "There is no certificate authority yet; it is created "
+                     "with the first device certificate")
+        old_fp = fingerprint(old)
+        for client in state["clients"]:
+            client.setdefault("ca", old_fp)
+        _atomic_write(_path(CA_PREV_CERT),
+                      old.public_bytes(serialization.Encoding.PEM))
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(_path(CA_KEY))
+        _, new = create_ca(suffix=_now().strftime("%Y-%m-%d"))
+        state["previous_ca"] = {"fingerprint": old_fp,
+                                "replaced": _iso(_now())}
+        save_state(state)
+        return old_fp, fingerprint(new)
+
+    old_fp, new_fp = _transaction(mutate)
+    logging.debug(f"USER_ACTIVITY: mtls_ca_regenerated old={old_fp} "
+                  f"new={new_fp}")
+    return get_status()
+
+
+def remove_previous_ca(confirm):
+    """Stop trusting the replaced CA and revoke its device certificates."""
+    if confirm is not True:
+        raise MtlsError(400, "Confirmation is required")
+
+    def mutate(state, last_seen):
+        previous = load_prev_ca_cert()
+        if previous is None:
+            raise MtlsError(404, "There is no old certificate authority")
+        current_fp, previous_fp = _ca_fingerprints()
+        remaining = {"clients": [
+            c for c in state["clients"]
+            if client_ca(c, current_fp, previous_fp) == "current"]}
+        if (effective_mode(state) == "on"
+                and not can_enforce(remaining, last_seen)):
+            raise MtlsError(
+                409, "Enforce is on and no device with a certificate from "
+                     "the new certificate authority has connected yet. Add "
+                     "and connect a device first, or switch to Test or Off")
+        revoked = []
+        for client in state["clients"]:
+            if (client_ca(client, current_fp, previous_fp) == "previous"
+                    and not client.get("revoked")):
+                client["revoked"] = True
+                client["revoked_reason"] = "ca_removed"
+                revoked.append(client.get("id"))
+        for name in (CA_PREV_CERT, CA_BUNDLE):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(_path(name))
+        state.pop("previous_ca", None)
+        save_state(state)
+        return previous_fp, revoked
+
+    previous_fp, revoked = _transaction(mutate)
+    logging.debug(f"USER_ACTIVITY: mtls_previous_ca_removed ca={previous_fp} "
+                  f"revoked={','.join(revoked) or '-'}")
+    return get_status()
+
+
 def reset(confirm):
     if confirm != "RESET":
         raise MtlsError(400, 'Confirmation "RESET" is required')
 
     def mutate(state, last_seen):
-        for name in (CA_KEY, CA_CERT):
+        for name in (CA_KEY, CA_CERT, CA_PREV_CERT, CA_BUNDLE):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(_path(name))
         save_state({"mode": "off", "clients": [], "reason": "reset"})

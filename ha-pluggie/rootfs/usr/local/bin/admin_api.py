@@ -5,6 +5,7 @@ import os
 import json
 import logging
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -17,6 +18,8 @@ from doorbell import start_doorbell_thread
 from logger import setup_logging, reload_options_log_level
 import mtls
 import mtls_remote
+import le_settings
+import tls_settings
 
 if os.environ.get("SUPERVISOR_TOKEN"):
     OPTIONS_FILE = "/ssl/pluggie/pluggie.json"
@@ -86,6 +89,11 @@ _ALLOWED_TOP_LEVEL_KEYS = frozenset({
     'basic_auth_username',
     'basic_auth_password',
     'log_level',
+    'acme_server',
+    'acme_root_ca_cert',
+    'key_type',
+    'elliptic_curve',
+    'tls12_enabled',
 })
 
 _ALLOWED_CONFIGURATION_KEYS = frozenset({
@@ -126,6 +134,142 @@ def _mtls_view(status):
     status["remote_notice"] = mtls_remote.remote_notice()
     status["state_notice"] = mtls_remote.state_notice()
     return status
+
+
+LETSENCRYPT_RUN = "/etc/services.d/letsencrypt/run"
+APPLY_CONFIG = "/usr/local/bin/apply_config.sh"
+_le_lock = threading.Lock()
+_le_job = {"thread": None, "again": False}
+
+
+def _certificate_update_running():
+    thread = _le_job["thread"]
+    return thread is not None and thread.is_alive()
+
+
+def _run_certificate_update(apply_first):
+    if apply_first:
+        os.system(APPLY_CONFIG)
+    while True:
+        try:
+            rc = subprocess.call([LETSENCRYPT_RUN])
+        except OSError as e:
+            logging.error(f"Cannot start the certificate update: {e}")
+            rc = None
+        status = le_settings.read_status()
+        if status is None or status.get("state") == "running":
+            le_settings.write_status(
+                "error", "The certificate was not updated, see the app log"
+                         + (f" (exit code {rc})" if rc else ""))
+        with _le_lock:
+            if not _le_job["again"]:
+                _le_job["thread"] = None
+                return
+            _le_job["again"] = False
+
+
+def start_certificate_update(apply_first=False):
+    """Run letsencrypt/run in the background: it (re)issues the
+    certificate when the settings changed. A request during a run starts
+    one more run afterwards."""
+    with _le_lock:
+        if _certificate_update_running():
+            _le_job["again"] = True
+            return False
+        le_settings.write_status("running", "Checking the certificate")
+        thread = threading.Thread(target=_run_certificate_update,
+                                  args=(apply_first,), daemon=True)
+        _le_job["thread"] = thread
+        _le_job["again"] = False
+        thread.start()
+        return True
+
+
+def _letsencrypt_view():
+    with open(OPTIONS_FILE, 'r') as f:
+        options = json.load(f)
+    if not isinstance(options, dict):
+        options = {}
+    pluggie_config = options.get('pluggie_config')
+    hostname = (pluggie_config.get('hostname')
+                if isinstance(pluggie_config, dict) else None)
+    if not isinstance(hostname, str) or not re.match(
+            r"\A[A-Za-z0-9.-]{1,253}\Z", hostname):
+        hostname = None
+    key_type, curve = le_settings.desired_key(options)
+    server = le_settings.acme_server(options)
+    return {
+        "settings": le_settings.settings_view(options),
+        "desired": {
+            "key_type": key_type,
+            "curve": curve,
+            "label": le_settings.key_label(key_type, curve),
+            "acme_server": server,
+            "default_server": server == le_settings.DEFAULT_ACME_SERVER,
+        },
+        "hostname": hostname,
+        "certificate": (le_settings.certificate_info(hostname)
+                        if hostname else None),
+        "pending_reason": (le_settings.reissue_reason(options, hostname)
+                           if hostname else None),
+        "next_renewal": (le_settings.next_renewal(hostname)
+                         if hostname else None),
+        "rate_limit": (le_settings.rate_limit_view(hostname)
+                       if hostname else None),
+        "status": le_settings.read_status(),
+        "running": _certificate_update_running(),
+    }
+
+
+def _report_tls12_change():
+    """Report a local TLS 1.2 change to the apiserver at once."""
+    def report():
+        try:
+            mtls_remote.poll(force=True)
+        except Exception as e:
+            logging.debug(f"Reporting the TLS 1.2 setting failed: "
+                          f"{type(e).__name__}")
+
+    mtls_remote.request_pull(doorbell=True)
+    threading.Thread(target=report, daemon=True).start()
+
+
+def _write_options(options):
+    le_settings.save_options(options, OPTIONS_FILE)
+
+
+def _merge_options(options):
+    """Merge sanitized options into pluggie.json under the options lock.
+    Returns (merged, access_key_changed, Let's Encrypt settings before)."""
+    with tls_settings.options_lock():
+        # Read the existing file to ensure we keep the structure
+        with open(OPTIONS_FILE, 'r') as f:
+            current_options = json.load(f)
+        le_before = le_settings.settings_view(current_options)
+
+        # Check if access_key is changing
+        access_key_changed = False
+        if 'configuration' in options and 'access_key' in options['configuration']:
+            new_access_key = options['configuration']['access_key']
+            current_access_key = current_options.get('configuration', {}).get('access_key')
+            if current_access_key != new_access_key and new_access_key != "XXXXX":
+                access_key_changed = True
+                logging.debug("Access key has changed, will restart container")
+            else:
+                logging.debug("Access key unchanged or set to default, no restart needed")
+
+        # Update with new values
+        for key in options:
+            if key in current_options:
+                if isinstance(current_options[key], dict) and isinstance(options[key], dict):
+                    current_options[key].update(options[key])
+                else:
+                    current_options[key] = options[key]
+            else:
+                current_options[key] = options[key]
+
+        _write_options(current_options)
+    return current_options, access_key_changed, le_before
 
 
 # Signal handler for reloading config
@@ -218,6 +362,13 @@ class AdminAPIHandler(BaseHTTPRequestHandler):
                 self._read_mtls_body()
                 mtls_remote.dismiss_state_notice()
                 self._send_json(200, _mtls_view(mtls.get_status()))
+            elif self.path == '/pluggie/api/mtls/ca/regenerate':
+                self._read_mtls_body()
+                self._send_json(200, _mtls_view(mtls.regenerate_ca()))
+            elif self.path == '/pluggie/api/mtls/ca/remove-previous':
+                payload = self._read_mtls_body()
+                status = mtls.remove_previous_ca(payload.get('confirm'))
+                self._send_json(200, _mtls_view(status))
             else:
                 match = _MTLS_REVOKE_RE.match(self.path)
                 if not match:
@@ -236,6 +387,79 @@ class AdminAPIHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"error": "Internal error"})
             except BrokenPipeError:
                 pass
+
+
+    def _handle_tls_post(self):
+        try:
+            payload = self._read_mtls_body()
+            enabled = payload.get('tls12_enabled')
+            old, _ = tls_settings.set_tls12(enabled)
+            if old != enabled:
+                _report_tls12_change()
+            self._send_json(200, tls_settings.get_status())
+        except (mtls.MtlsError, tls_settings.TlsError) as e:
+            self._send_json(e.status, {"error": e.message})
+        except BrokenPipeError:
+            logging.warning("Broken pipe error in TLS endpoint")
+        except Exception as e:
+            logging.error(f"Error in TLS endpoint: {type(e).__name__}")
+            try:
+                self._send_json(500, {"error": "Internal error"})
+            except BrokenPipeError:
+                pass
+
+
+    def _handle_letsencrypt_post(self):
+        try:
+            payload = self._read_mtls_body()
+            if self.path == '/pluggie/api/letsencrypt/renew':
+                self._renew_certificate(payload)
+                return
+            # "Check certificate now": never issues before the renewal is due
+            start_certificate_update()
+            self._send_json(200, _letsencrypt_view())
+        except mtls.MtlsError as e:
+            self._send_json(e.status, {"error": e.message})
+        except BrokenPipeError:
+            logging.warning("Broken pipe error in Let's Encrypt endpoint")
+        except Exception as e:
+            logging.error(
+                f"Error in Let's Encrypt endpoint: {type(e).__name__}")
+            try:
+                self._send_json(500, {"error": "Internal error"})
+            except BrokenPipeError:
+                pass
+
+
+    def _renew_certificate(self, payload):
+        """"Renew certificate now": a new certificate even when nothing
+        differs, within the forced reissue quota."""
+        if payload.get('confirm') is not True:
+            self._send_json(400, {"error": "Confirmation is required"})
+            return
+        view = _letsencrypt_view()
+        if not view["hostname"] or not view["certificate"]:
+            self._send_json(409, {"error": "There is no certificate to "
+                                           "renew yet"})
+            return
+        if view["running"]:
+            self._send_json(409, {"error": "A certificate update is already "
+                                           "running"})
+            return
+        limit = view["rate_limit"]
+        if limit["remaining"] <= 0:
+            self._send_json(429, {
+                "error": f"The certificate was already issued again "
+                         f"{limit['max']} times in {limit['window_days']} "
+                         f"days (Let's Encrypt limits). Next possible: "
+                         f"{limit['next_slot']}",
+                "next_slot": limit["next_slot"]})
+            return
+        le_settings.request_reissue(force=True)
+        start_certificate_update()
+        logging.debug(f"USER_ACTIVITY: letsencrypt_renew_requested "
+                      f"hostname={view['hostname']}")
+        self._send_json(200, _letsencrypt_view())
 
 
     def _handle_ownership_proof(self):
@@ -593,6 +817,23 @@ class AdminAPIHandler(BaseHTTPRequestHandler):
                     except BrokenPipeError:
                         return
 
+            elif self.path in ('/pluggie/api/letsencrypt', '/pluggie/api/tls'):
+                try:
+                    if self.path == '/pluggie/api/tls':
+                        view = tls_settings.get_status()
+                    else:
+                        view = _letsencrypt_view()
+                    self._send_json(200, view, no_store=True)
+                except BrokenPipeError:
+                    logging.warning(f"Broken pipe error in {self.path}")
+                    return
+                except Exception as e:
+                    logging.error(f"Error in {self.path}: {type(e).__name__}")
+                    try:
+                        self._send_json(500, {"error": "Internal error"})
+                    except BrokenPipeError:
+                        return
+
             elif self.path == '/pluggie/api/cert-verify':
                 try:
                     result = get_last_result()
@@ -674,45 +915,65 @@ class AdminAPIHandler(BaseHTTPRequestHandler):
                             }).encode())
                             return
 
-                    # Read the existing file to ensure we keep the structure
-                    with open(OPTIONS_FILE, 'r') as f:
-                        current_options = json.load(f)
+                    # Let's Encrypt and TLS settings: invalid input saves nothing
+                    try:
+                        options.update(le_settings.validate(options))
+                    except le_settings.SettingsError as e:
+                        self._send_json(400, {
+                            "status": "error",
+                            "message": e.message,
+                            "field": e.field,
+                        })
+                        return
+                    tls12 = options.pop('tls12_enabled', None)
+                    if tls12 is not None and not isinstance(tls12, bool):
+                        self._send_json(400, {
+                            "status": "error",
+                            "message": "tls12_enabled must be true or false",
+                            "field": "tls12_enabled",
+                        })
+                        return
 
-                    # Check if access_key is changing
-                    access_key_changed = False
-                    if 'configuration' in options and 'access_key' in options['configuration']:
-                        new_access_key = options['configuration']['access_key']
-                        current_access_key = current_options.get('configuration', {}).get('access_key')
-                        if current_access_key != new_access_key and new_access_key != "XXXXX":
-                            access_key_changed = True
-                            logging.debug("Access key has changed, will restart container")
-                        else:
-                            access_key_changed = False
-                            logging.debug("Access key unchanged or set to default, no restart needed")
+                    current_options, access_key_changed, le_before = \
+                        _merge_options(options)
+                    le_changed = (le_settings.settings_view(current_options)
+                                  != le_before)
+                    if le_changed:
+                        # user change: issue again now, not at the renewal
+                        le_settings.request_reissue()
+                        logging.debug(
+                            "USER_ACTIVITY: letsencrypt_settings_changed "
+                            + " ".join(
+                                f"{k}={le_settings.settings_view(current_options)[k]}"
+                                for k in ('key_type', 'elliptic_curve')))
 
-                    # Update with new values
-                    for key in options:
-                        if key in current_options:
-                            if isinstance(current_options[key], dict) and isinstance(options[key], dict):
-                                current_options[key].update(options[key])
-                            else:
-                                current_options[key] = options[key]
-                        else:
-                            current_options[key] = options[key]
-
-                    # Write back the updated options
-                    with open(OPTIONS_FILE, 'w') as f:
-                        json.dump(current_options, f, indent=2)
+                    if tls12 is not None:
+                        try:
+                            old_tls12, _ = tls_settings.set_tls12(tls12)
+                        except tls_settings.TlsError as e:
+                            self._send_json(e.status, {
+                                "status": "error",
+                                "message": e.message,
+                                "field": "tls12_enabled",
+                            })
+                            return
+                        if old_tls12 != tls12:
+                            _report_tls12_change()
 
                     self._set_headers()
                     response = {"status": "success"}
 
                     if access_key_changed:
                         response["message"] = "Access key updated, container will restart. Please wait."
+                    elif le_changed:
+                        response["certificate_update"] = True
 
                     self.wfile.write(json.dumps(response).encode())
 
-                    if not delay_apply and not access_key_changed:
+                    if le_changed and not access_key_changed:
+                        # apply_config.sh first, then the certificate
+                        start_certificate_update(apply_first=not delay_apply)
+                    elif not delay_apply and not access_key_changed:
                         import threading
 
                         def apply_config_process():
@@ -807,6 +1068,13 @@ class AdminAPIHandler(BaseHTTPRequestHandler):
 
             elif self.path == '/pluggie/api/ownership-proof':
                 self._handle_ownership_proof()
+
+            elif self.path == '/pluggie/api/tls':
+                self._handle_tls_post()
+
+            elif self.path in ('/pluggie/api/letsencrypt/update',
+                               '/pluggie/api/letsencrypt/renew'):
+                self._handle_letsencrypt_post()
 
             else:
                 try:

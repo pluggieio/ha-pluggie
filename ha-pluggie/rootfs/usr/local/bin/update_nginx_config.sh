@@ -41,6 +41,23 @@ _is_clean_value() {
     [ -n "$1" ] && ! [[ "$1" =~ [[:cntrl:]] ]]
 }
 
+HTPASSWD_DIR=/etc/nginx/auth
+HTPASSWD_FILE=${HTPASSWD_DIR}/.htpasswd
+
+# Owned by root, group nginx (workers read it): no chmod of a file owned by
+# another user, so it works without CAP_FOWNER (restricted capabilities).
+_write_htpasswd() {
+    local tmp
+    mkdir -p "${HTPASSWD_DIR}"
+    chown root:nginx "${HTPASSWD_DIR}"
+    chmod 750 "${HTPASSWD_DIR}"
+    tmp=$(mktemp "${HTPASSWD_DIR}/.htpasswd.XXXXXX")
+    printf '%s:%s\n' "$1" "$2" > "${tmp}"
+    chown root:nginx "${tmp}"
+    chmod 640 "${tmp}"
+    mv -f "${tmp}" "${HTPASSWD_FILE}"
+}
+
 if ! _is_uint "${PLUGGIE_HTTP_PORT}"; then
     bashio::log.warning "Invalid http_port, falling back to 54001"
     PLUGGIE_HTTP_PORT=54001
@@ -187,7 +204,7 @@ if [[ "${PROXIED_HOST}" == *"homeassistant"* || "${PROXIED_HOST}" == *"hass"* ]]
     bashio::log.debug "Home Assistant URL detected: ${PROXIED_HOST}"
 
     if bashio::config.has_value "basic_auth_username" && bashio::config.has_value "basic_auth_password"; then
-        bashio::log.warning "Basic authentication cannot be used with Home Assistant URLs. Your basic_auth settings will be ignored."
+        bashio::log.warning "Basic authentication cannot be used with Home Assistant URLs. Your basic_auth settings will be ignored, use client certificates (mTLS) instead."
     fi
 fi
 
@@ -277,9 +294,8 @@ EOF
 
 EOF
 
+    BASIC_AUTH_ON=0
     if [ ${IS_HOMEASSISTANT} -eq 0 ] && bashio::config.has_value "basic_auth_username" && bashio::config.has_value "basic_auth_password"; then
-        mkdir -p /etc/nginx/auth
-
         basic_user=$(bashio::config 'basic_auth_username')
         basic_pass=$(bashio::config 'basic_auth_password')
 
@@ -290,17 +306,20 @@ EOF
         else
             # Pipe password via stdin so it doesn't appear in process args (ps).
             hashed_pass=$(printf '%s' "${basic_pass}" | openssl passwd -apr1 -stdin)
-            printf '%s:%s\n' "${basic_user}" "${hashed_pass}" > /etc/nginx/auth/.htpasswd
-            chown -R nginx:nginx /etc/nginx/auth
-            chmod 600 /etc/nginx/auth/.htpasswd
+            _write_htpasswd "${basic_user}" "${hashed_pass}"
+            BASIC_AUTH_ON=1
 
             cat <<EOF >> ${PLUGGIE_CONF}
         # Basic authentication
         auth_basic "Restricted Access";
-        auth_basic_user_file /etc/nginx/auth/.htpasswd;
+        auth_basic_user_file ${HTPASSWD_FILE};
 
 EOF
         fi
+    fi
+    # No stale credentials once Basic Authentication is off
+    if [ ${BASIC_AUTH_ON} -eq 0 ]; then
+        rm -f "${HTPASSWD_FILE}"
     fi
 
     cat <<EOF >> ${PLUGGIE_CONF}

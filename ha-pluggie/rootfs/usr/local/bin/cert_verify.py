@@ -156,7 +156,21 @@ def _resolve_hostname_doh(hostname):
     return None
 
 
-def _get_remote_cert_fingerprint(hostname, ip_addr, port=443):
+def _not_after(cert_bytes, pem=False):
+    """notAfter of a certificate as ISO 8601 UTC ("...Z"), or None."""
+    try:
+        from cryptography import x509
+        if pem:
+            cert = x509.load_pem_x509_certificate(cert_bytes)
+        else:
+            cert = x509.load_der_x509_certificate(cert_bytes)
+        return cert.not_valid_after_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception as exc:
+        logging.debug("Cannot read certificate expiry: %s", exc)
+        return None
+
+
+def _get_remote_cert_fingerprint(hostname, ip_addr, port=443, info=None):
     """
     Connect to *ip_addr* on *port* using TLS with SNI set to *hostname*
     and return the SHA-256 fingerprint of the peer certificate in DER form.
@@ -165,6 +179,7 @@ def _get_remote_cert_fingerprint(hostname, ip_addr, port=443):
         hostname: SNI hostname for the TLS handshake.
         ip_addr:  Resolved IP address to connect to.
         port:     Target port (default 443).
+        info:     Optional dict, receives "not_after" of the certificate.
 
     Returns:
         A colon-separated SHA-256 fingerprint string, or None on error.
@@ -193,6 +208,8 @@ def _get_remote_cert_fingerprint(hostname, ip_addr, port=443):
                 )
                 return None
 
+            if info is not None:
+                info["not_after"] = _not_after(der_cert)
             sha256 = hashlib.sha256(der_cert).hexdigest().upper()
             fingerprint = ":".join(
                 sha256[i:i + 2] for i in range(0, len(sha256), 2)
@@ -305,20 +322,9 @@ def _cert_issuance_in_progress():
     return age < CERT_BUSY_MAX_AGE
 
 
-def _get_local_cert_fingerprint(hostname):
-    """
-    Read the local Let's Encrypt certificate and return its SHA-256
-    fingerprint.
-
-    The certificate path is derived from the standard certbot directory
-    layout under the Pluggie SSL directory.
-
-    Args:
-        hostname: The hostname whose certificate to read.
-
-    Returns:
-        A colon-separated SHA-256 fingerprint string, or None on error.
-    """
+def _local_cert_path(hostname):
+    """Path of the local certificate (certbot layout under the Pluggie
+    SSL directory); it may not exist."""
     # Determine Pluggie SSL directory
     if os.environ.get("SUPERVISOR_TOKEN"):
         pluggie_dir = "/ssl/pluggie"
@@ -339,7 +345,30 @@ def _get_local_cert_fingerprint(hostname):
                     if os.path.isfile(candidate):
                         cert_path = candidate
                         break
+    return cert_path
 
+
+def _get_local_cert_not_after(hostname):
+    """notAfter of the local certificate, or None."""
+    try:
+        with open(_local_cert_path(hostname), "rb") as fh:
+            return _not_after(fh.read(), pem=True)
+    except OSError:
+        return None
+
+
+def _get_local_cert_fingerprint(hostname):
+    """
+    Read the local Let's Encrypt certificate and return its SHA-256
+    fingerprint.
+
+    Args:
+        hostname: The hostname whose certificate to read.
+
+    Returns:
+        A colon-separated SHA-256 fingerprint string, or None on error.
+    """
+    cert_path = _local_cert_path(hostname)
     if not os.path.isfile(cert_path):
         logging.warning("Local certificate not found at %s", cert_path)
         return None
@@ -418,6 +447,8 @@ def run_verification():
         "error": None,
         "cert_dir": None,
         "cert_hint": None,
+        "remote_not_after": None,
+        "local_not_after": None,
     }
     probe = {"hold": None}
     session = _api_session()
@@ -502,8 +533,11 @@ def _verify(result, session, probe):
     result["probed"] = True
     with _state_lock:
         _probe_times["last"] = time.monotonic()
-    remote_fp = _get_remote_cert_fingerprint(hostname, ip_addr, 443)
+    remote_info = {}
+    remote_fp = _get_remote_cert_fingerprint(hostname, ip_addr, 443,
+                                             remote_info)
     result["remote_fingerprint"] = remote_fp
+    result["remote_not_after"] = remote_info.get("not_after")
 
     if not remote_fp:
         result["status"] = "error"
@@ -513,6 +547,7 @@ def _verify(result, session, probe):
     # Step 3: get local certificate fingerprint
     local_fp = _get_local_cert_fingerprint(hostname)
     result["local_fingerprint"] = local_fp
+    result["local_not_after"] = _get_local_cert_not_after(hostname)
 
     # Store cert location hint for UI
     live_path = f"letsencrypt/live/{hostname}/"
@@ -697,6 +732,10 @@ def _report_to_apiserver(result, session=None, phase=None,
                 "match": result.get("match"),
                 "timestamp": result.get("timestamp"),
             })
+            # Certificate expiry; omitted when unknown
+            for name in ("remote_not_after", "local_not_after"):
+                if result.get(name):
+                    payload[name] = result[name]
         if phase:
             payload["phase"] = phase
         overhead = pending_overhead()

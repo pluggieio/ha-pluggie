@@ -117,6 +117,16 @@ fi
 
 PLUGGIE_HTTP_PORT=$(bashio::config 'pluggie_config.http_port' '54001')
 
+# One-time: the old Let's Encrypt form default becomes the Pluggie default
+LOG_LEVEL="${log_level}" /usr/local/bin/le_settings.py migrate >/dev/null \
+    || bashio::log.warning "Let's Encrypt settings migration failed"
+
+# TLS protocols (TLS 1.2 can be turned off in the admin interface)
+if ! LOG_LEVEL="${log_level}" /usr/local/bin/tls_settings.py render >/dev/null; then
+    bashio::log.warning "Could not read the TLS 1.2 setting, TLS 1.2 stays allowed"
+    echo "ssl_protocols TLSv1.2 TLSv1.3;" > /etc/nginx/pluggie-tls.conf
+fi
+
 # Check if brotli module is available
 BROTLI_AVAILABLE=false
 if [ -f "/usr/lib/nginx/modules/ngx_http_brotli_filter_module.so" ]; then
@@ -142,8 +152,8 @@ http {
     sendfile on;
     tcp_nopush on;
 
-    # SSL settings
-    ssl_protocols TLSv1.2 TLSv1.3;
+    # SSL settings; ssl_protocols from tls_settings.py (TLS 1.2 setting)
+    include /etc/nginx/pluggie-tls.conf;
     ssl_ecdh_curve X25519MLKEM768/X25519:prime256v1:secp384r1;
     ssl_prefer_server_ciphers on;
     ssl_session_cache shared:SSL:2m;

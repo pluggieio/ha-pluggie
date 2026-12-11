@@ -8,11 +8,19 @@ s6-svc -O /var/run/s6/legacy-services/letsencrypt
 # remove the DSA warning filter once certbot (5.10.0) no longer imports DSA
 certbot() { PYTHONWARNINGS="ignore:DSA is deprecated" command certbot "$@"; }
 
+# Issuance status for the admin interface (never fails the script)
+le_status() {
+    /usr/local/bin/le_settings.py status "$@" >/dev/null 2>&1 || true
+}
+
 # certbot output to the add-on log in its format
+# must return 0 for empty output (bashio errexit)
 log_certbot() {
     local level="$1" line
     while IFS= read -r line; do
-        [ -n "${line}" ] && "bashio::log.${level}" "certbot: ${line}"
+        if [ -n "${line}" ]; then
+            "bashio::log.${level}" "certbot: ${line}"
+        fi
     done <<< "$2"
 }
 
@@ -92,14 +100,14 @@ bashio::log.debug "Checking Pluggie Endpoint DNS records."
 # fill ENDPOINT_ARR with all ENDPOINT IP addresses
 # IPv4
 IPCOUNT=0
-for i in `dig +short ${PLUGGIE_ENDPOINT1_SHORT} A @${PLUGGIE_DNS} |grep -v "\.$"`
+for i in `dig +short ${PLUGGIE_ENDPOINT1_SHORT} A @${PLUGGIE_DNS} |grep -v -e "\.$" -e "^;"`
 do
   IPCOUNT=$((IPCOUNT+1))
   ENDPOINT_ARR[$IPCOUNT,1]="A"
   ENDPOINT_ARR[$IPCOUNT,2]="$i"
 done
 # IPv6
-for i in `dig +short ${PLUGGIE_ENDPOINT1_SHORT} AAAA @${PLUGGIE_DNS} |grep -v "\.$"`
+for i in `dig +short ${PLUGGIE_ENDPOINT1_SHORT} AAAA @${PLUGGIE_DNS} |grep -v -e "\.$" -e "^;"`
 do
   IPCOUNT=$((IPCOUNT+1))
   ENDPOINT_ARR[$IPCOUNT,1]="AAAA"
@@ -107,12 +115,20 @@ do
 done
 
 # CNAME
-for i in `dig +short ${PLUGGIE_ENDPOINT1_SHORT} CNAME @${PLUGGIE_DNS} |grep -v "\.$"`
+for i in `dig +short ${PLUGGIE_ENDPOINT1_SHORT} CNAME @${PLUGGIE_DNS} |grep -v -e "\.$" -e "^;"`
 do
   IPCOUNT=$((IPCOUNT+1))
   ENDPOINT_ARR[$IPCOUNT,1]="CNAME"
   ENDPOINT_ARR[$IPCOUNT,2]="$i"
 done
+
+# no answer at all (resolver unreachable or timed out): retry later
+if [ "${IPCOUNT}" -eq 0 ]; then
+  bashio::log.warning "DNS lookup of ${PLUGGIE_ENDPOINT1_SHORT} via ${PLUGGIE_DNS} returned no records. Sleeping for 60 seconds to run loop again"
+  le_status waiting "Waiting for DNS server ${PLUGGIE_DNS}"
+  sleep 60
+  exec $0
+fi
 
 
 HNAMES=${PLUGGIE_HOSTNAME}
@@ -127,7 +143,7 @@ do
   for ((i=1;i<=${IPCOUNT};i++))
   do
     # fill HNAMEIP_ARR with all resolved IP addresses of HA hostnames
-    readarray -t HNAMEIP_ARR < <(dig +short ${HNAME} ${ENDPOINT_ARR[$i,1]} @${PLUGGIE_DNS}|grep -v "\.$")
+    readarray -t HNAMEIP_ARR < <(dig +short ${HNAME} ${ENDPOINT_ARR[$i,1]} @${PLUGGIE_DNS}|grep -v -e "\.$" -e "^;")
 
     # check if endpoint IP address is in HA hostnames array and add return code (0/1)
     # to endpoint array to signal which DNS record is OK or NOT OK
@@ -158,11 +174,17 @@ then
   bashio::log.error "Please create 'CNAME' DNS record pointing to '${PLUGGIE_ENDPOINT1_SHORT}'"
   # 'sleep 60' instead of 'exit 1' to keep running for case the DNS records will become valid again
   bashio::log.info "Waiting for DNS propagation. Sleeping for 60 seconds to run loop again"
+  le_status waiting "Waiting until ${HNAMES} points to Pluggie (DNS)"
   sleep 60
   exec $0
 else
   bashio::log.debug "All DNS records for ${HNAMES} valid."
 fi
+
+# One certificate run at a time (start, renewal, admin interface);
+# processes started below must not inherit fd 8
+exec 8>/tmp/pluggie_letsencrypt.lock
+flock 8
 
 # Tell cert_verify.py that certificate issuance is in progress
 CERT_BUSY_FILE=/tmp/pluggie_cert_busy
@@ -189,42 +211,12 @@ if bashio::config.has_value 'acme_server' ; then
     fi
 fi
 
-# Key detection or manual ECDSA/RSA selection
-if bashio::config.exists 'key_type'; then
-    # Use key type set in configuration
-    KEY_TYPE=$(bashio::config 'key_type')
-    KEY_ARGUMENTS+=("--key-type" "${KEY_TYPE}")
-    if [ "${KEY_TYPE}" == "ecdsa" ]; then
-        if bashio::config.exists 'elliptic_curve'; then
-            ELLIPTIC_CURVE=$(bashio::config 'elliptic_curve')
-            KEY_ARGUMENTS+=("--elliptic-curve" "${ELLIPTIC_CURVE}")
-        else
-            KEY_ARGUMENTS+=("--elliptic-curve" "secp384r1")
-        fi
-    fi
-else
-    bashio::log.debug "Detecting existing certificate type for ${DOMAIN_ARR[1]}"
-    CB_OUT=$(certbot certificates --non-interactive --cert-name "${DOMAIN_ARR[1]}" --config-dir "$CERT_DIR" --work-dir "$WORK_DIR" 2>&1)
-    log_certbot debug "${CB_OUT}"
-    readarray -t CBCERTS <<< "${CB_OUT}"
-    for output in "${CBCERTS[@]}"; do
-        if [[ $output =~ "No certificates found." ]]; then
-            bashio::log.debug "No certificate found - using 'ecdsa' key type."
-            KEY_ARGUMENTS+=("--key-type" "ecdsa")
-            break
-        fi
-        if [[ $output =~ "Key Type: RSA" ]]; then
-            bashio::log.debug "Existing certificate using 'rsa' key type."
-            KEY_ARGUMENTS+=("--key-type" "rsa")
-            break
-        fi
-        if [[ $output =~ "Key Type: ECDSA" ]]; then
-            bashio::log.debug "Existing certificate using 'ecdsa' key type."
-            KEY_ARGUMENTS+=("--key-type" "ecdsa")
-            break
-        fi
-    done
+# Key type and curve from the settings ("default": ECDSA P-384)
+mapfile -t KEY_ARGUMENTS < <(/usr/local/bin/le_settings.py key-args 2>/dev/null || true)
+if [ "${#KEY_ARGUMENTS[@]}" -eq 0 ]; then
+    KEY_ARGUMENTS=("--key-type" "ecdsa" "--elliptic-curve" "secp384r1")
 fi
+bashio::log.debug "Certificate key: ${KEY_ARGUMENTS[*]}"
 
 # Generate a new certificate if necessary or expand a previous certificate if domains has changed
 if [[ "${__BASHIO_LOG_LEVEL}" -eq "${__BASHIO_LOG_LEVEL_DEBUG}" ]]; then
@@ -253,8 +245,36 @@ else
     bashio::log.debug "No existing certificate for ${DOMAIN_ARR[1]}. Will request a new one."
 fi
 
+# Key type, curve or ACME server differ from the certificate: issued again
+# now only when the user changed the settings in the admin interface or
+# pressed "Renew certificate now" (forced even when nothing differs); at
+# most REISSUE_MAX times a week (le_settings.py); otherwise, e.g. new
+# Pluggie defaults, at the next renewal
+RENEW_MODE="--keep-until-expiring"
+STATUS_DONE="unchanged"
+STATUS_MESSAGE="the certificate is valid and matches the settings, no renewal needed yet"
+mapfile -t REISSUE < <(/usr/local/bin/le_settings.py reissue-check "${DOMAIN_ARR[1]}" 2>/dev/null || true)
+REISSUE_DECISION="${REISSUE[0]:-none}"
+REISSUE_REASON="${REISSUE[1]:-}"
+if [ "${REISSUE_DECISION}" = "reissue" ] && [ -f "${EXISTING_CERT}" ]; then
+    bashio::log.info "New certificate requested (${REISSUE_REASON}), requesting it now."
+    /usr/local/bin/le_settings.py reissue-record "${DOMAIN_ARR[1]}" || true
+    RENEW_MODE="--force-renewal"
+    SKIP_CERTBOT=0
+elif [ "${REISSUE_DECISION}" = "rate_limited" ]; then
+    bashio::log.warning "New certificate requested (${REISSUE_REASON}), but the certificate was already issued again 3 times in 7 days. Keeping the current certificate, changed settings apply at the next renewal."
+    STATUS_DONE="rate_limited"
+    STATUS_MESSAGE="New certificate requested (${REISSUE_REASON}), but the certificate was already issued again 3 times in 7 days (Let's Encrypt limits). The current certificate stays; changed settings apply at the next renewal."
+elif [ "${REISSUE_DECISION}" = "scheduled" ]; then
+    bashio::log.warning "Certificate settings differ from the current certificate (${REISSUE_REASON})."
+    STATUS_DONE="scheduled"
+    STATUS_MESSAGE="Settings differ from the current certificate (${REISSUE_REASON})"
+fi
+
 if [ "${SKIP_CERTBOT}" -eq 0 ]; then
-    if CB_OUT=$(certbot certonly ${QUIET_OPT} --non-interactive --keep-until-expiring --expand \
+    CERT_FP_BEFORE="$(openssl x509 -in "${EXISTING_CERT}" -noout -fingerprint -sha256 2>/dev/null || true)"
+    le_status running "Requesting the certificate from the ACME server"
+    if CB_OUT=$(certbot certonly ${QUIET_OPT} --non-interactive "${RENEW_MODE}" --expand \
         --email "${PLUGGIE_EMAIL}" --agree-tos \
         "${KEY_ARGUMENTS[@]}" \
         --cert-name "${DOMAIN_ARR[1]}" "${DOMAIN_ARR[@]}" \
@@ -263,8 +283,16 @@ if [ "${SKIP_CERTBOT}" -eq 0 ]; then
         --preferred-chain "ISRG Root X1" 2>&1); then
         log_certbot debug "${CB_OUT}"
         bashio::log.debug "certbot completed successfully."
+        STATUS_DONE="success"
+        if [ "${CERT_FP_BEFORE}" != "$(openssl x509 -in "${EXISTING_CERT}" -noout -fingerprint -sha256 2>/dev/null)" ]; then
+            STATUS_MESSAGE="a new certificate was issued and is now in use"
+        else
+            STATUS_MESSAGE="the certificate is valid and matches the settings, no renewal needed yet"
+        fi
     else
         log_certbot warning "${CB_OUT}"
+        STATUS_DONE="error"
+        STATUS_MESSAGE="certbot: $({ printf '%s\n' "${CB_OUT}" | grep -v '^[[:space:]]*$' | tail -n 6 | tr '\n' ' '; } || true)"
         # certbot failed (e.g. ACME server outage). With --keep-until-expiring it does
         # not delete existing files, so we can fall back to the current certificate if
         # one exists and is not yet expired.
@@ -292,11 +320,12 @@ if pgrep nginx &>/dev/null; then
 else
     # Start nginx
     bashio::log.debug "Starting NGINX with new configuration"
-    nginx -c /etc/nginx/nginx.conf
+    nginx -c /etc/nginx/nginx.conf 8>&-
 fi
 
 # Cert and nginx are in sync, run verification now
 rm -f "${CERT_BUSY_FILE}"
 touch /tmp/cert_verify_trigger
+le_status "${STATUS_DONE}" "${STATUS_MESSAGE}"
 
 bashio::log.info "Pluggie started."

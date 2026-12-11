@@ -34,13 +34,13 @@ ENV S6_VERBOSITY=0 \
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN set -x \
+    && apk upgrade --no-cache \
     && apk add --no-cache \
         wireguard-tools \
         nginx~${NGINX_VERSION} \
         nginx-mod-http-brotli~${NGINX_VERSION} \
-        apache2-utils \
-        openresolv \
         openssl \
+    && apk del --no-cache xz \
     && pip3 install --no-cache-dir --root-user-action=ignore --find-links \
         "https://wheels.home-assistant.io/alpine-$(cut -d '.' -f 1-2 < /etc/alpine-release)/${BUILD_ARCH}/" \
         cryptography==${CRYPTOGRAPHY_VERSION} \

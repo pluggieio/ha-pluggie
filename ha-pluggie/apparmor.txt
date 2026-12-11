@@ -103,8 +103,6 @@ profile pluggie flags=(attach_disconnected,mediate_deleted) {
   # System files
   /etc/os-release r,
   /ssl/pluggie/domains.gen rwk,
-  /run/resolvconf/ rwk,
-  /run/resolvconf/** rwix,
   /etc/resolv.conf rw,
   /etc/resolv.conf.bak rw,
 

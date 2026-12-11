@@ -1,6 +1,8 @@
 #!/usr/local/bin/python
 """Remote commands from the Pluggie apiserver and tunnel ownership proof.
 
+Each command fetch reports the mTLS mode and the TLS 1.2 setting.
+
 Commands are fetched when the Pluggie endpoint rings the doorbell
 (doorbell.py), after start or reconnect (get_config.py), when the mTLS mode
 changed, and every 60 s while mTLS is on with an apiserver that announces
@@ -24,6 +26,7 @@ import time
 import requests
 
 import mtls
+import tls_settings
 from logger import setup_logging
 
 OPTIONS_FILE = "/data/pluggie.json"
@@ -39,6 +42,8 @@ DOORBELL_INTERVAL = 5
 RETRY_MAX_INTERVAL = 900
 TYPE_MTLS_DISABLE = "mtls_disable"
 TYPE_CONFIG_REFRESH = "config_refresh"
+TYPE_TLS12_ENABLE = "tls12_enable"
+TYPE_TLS12_DISABLE = "tls12_disable"
 EVENT_STATE_MISSING = "state_missing"
 EVENTS_FILE = "remote_events.json"
 REPORTED_MODE_FILE = "reported_mode.json"
@@ -286,12 +291,17 @@ def _ack_pending(event, now_dt):
     return now_dt - created < ACK_RETRY_WINDOW
 
 
+def tls12_state():
+    return "on" if tls_settings.read_tls12(OPTIONS_FILE) else "off"
+
+
 def _report_params(mode):
     params = {"mode": mode}
     if mode == "off":
         reason = mtls.off_reason()
         if reason:
             params["reason"] = reason
+    params["tls12"] = tls12_state()
     return params
 
 
@@ -400,6 +410,8 @@ def execute(command):
         logging.warning("Tunnel settings changed in the Pluggie account, "
                         "refreshing configuration")
         return "done", "refresh requested"
+    if command.get("type") in (TYPE_TLS12_ENABLE, TYPE_TLS12_DISABLE):
+        return _execute_tls12(command.get("type") == TYPE_TLS12_ENABLE)
     if command.get("type") != TYPE_MTLS_DISABLE:
         return "failed", "unsupported command type"
     try:
@@ -413,6 +425,21 @@ def execute(command):
         logging.error(f"mTLS remote: turning off failed: {type(exc).__name__}")
         return "failed", "internal error"
     return "done", "mode off"
+
+
+def _execute_tls12(enabled):
+    try:
+        old, _ = tls_settings.set_tls12(enabled, source="remote")
+    except tls_settings.TlsError as exc:
+        logging.error(f"TLS 1.2 remote change failed: {exc.message}")
+        return "failed", exc.message[:DETAIL_MAX]
+    except Exception as exc:
+        logging.error(f"TLS 1.2 remote change failed: {type(exc).__name__}")
+        return "failed", "internal error"
+    state = "on" if enabled else "off"
+    if old == enabled:
+        return "done", f"tls12 already {state}"
+    return "done", f"tls12 {state}"
 
 
 def poll(now=None, force=False):
@@ -476,16 +503,18 @@ def _poll(now, force):
         _clear_pull_request()
         _set_legacy_poll(not doorbell)
         note_hostname(hostname)
+        tls12 = tls12_state()
         executed = _run_commands(session, context, commands)
         if executed:
-            _report_changed_mode(session, context, mode)
+            _report_changed_mode(session, context, mode, tls12)
         return executed
 
 
-def _report_changed_mode(session, context, old_mode):
-    """Report a mode changed by a command at once, not after the throttle."""
+def _report_changed_mode(session, context, old_mode, old_tls12=None):
+    """Report a mode or TLS 1.2 setting changed by a command at once, not
+    after the throttle."""
     mode = mtls.effective_mode(mtls.load_state())
-    if mode == old_mode:
+    if mode == old_mode and (old_tls12 is None or tls12_state() == old_tls12):
         return
     try:
         fetch_commands(session, context, mode)
